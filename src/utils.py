@@ -1,6 +1,5 @@
 import math
 
-
 def gerar_grade_bbox(
     bbox: list[float], step: float
 ) -> list[tuple[float, float, float, float]]:
