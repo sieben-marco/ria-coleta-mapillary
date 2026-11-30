@@ -7,41 +7,95 @@ PROJECT_ROOT = Path.cwd()
 load_dotenv(PROJECT_ROOT / ".env")
 
 MAPILLARY_ACCESS_TOKEN = os.getenv("MAPILLARY_ACCESS_TOKEN", "").strip()
+MAPILLARY_API_URL = os.getenv("MAPILLARY_API_URL", "").strip()
 PLACEHOLDER_TOKENS = {"", "MLY|seu_token_aqui", "seu_token_aqui"}
 
-# Porto Alegre: Centro Histórico / Cidade Baixa / Bom Fim / Floresta.
-# Ordem: [min_lon, min_lat, max_lon, max_lat].
+# Locations to collect images from.
+# BBOX format: [min_lon, min_lat, max_lon, max_lat].
 
-# AREA JARDIM ITU-SABARA
-POA_BBOX = [-51.17801,-30.03878,-51.09904,-30.00185]
-# AREA MATHIAS VELHO
-# POA_BBOX = [-51.23569,-29.91097,-51.18178,-29.89252]
-# AREA MOINHOS DE VENTO INDEPENDENCIA
-# POA_BBOX = [-51.212157,-30.026783,-51.204207,-30.024479]
+LOCATIONS = [
+    {
+        "name": "canoas",
+        "bbox": [-51.17801, -30.03878, -51.09904, -30.00185],
+    },
+    {
+        "name": "jardim_itu_sabara",
+        "bbox": [-51.16260, -30.03336, -51.11454, -30.00720],
+    },
+    {
+        "name": "sao-geraldo",
+        "bbox": [-51.22650, -30.02258, -51.17844, -29.99642],
+    },
+    {
+        "name": "moinhos_vento_independencia",
+        "bbox": [-51.21524, -30.03000, -51.19120, -30.01692],
+    },
+    {
+        "name": "passo_das_pedras",
+        "bbox": [-51.15093, -30.03488, -51.10286, -30.00872],
+    },
+    {
+        "name": "vila_ipiranga",
+        "bbox": [-51.17595, -30.03169, -51.12788, -30.00553],        
+    }
+]
 
 BBOX_STEP = 0.008
 
-MAPILLARY_API_URL = "https://graph.mapillary.com/images"
+# Global image collection limit across all locations.
+TARGET_TOTAL_IMAGES = 1500
+
+# Maximum number of results returned per Mapillary API request.
+API_LIMIT = 200
+
+# Target number of images per location.
+# The global target is divided equally among configured locations.
+TARGET_IMAGES_PER_LOCATION = (
+    TARGET_TOTAL_IMAGES // len(LOCATIONS)
+)
+
+
 MAPILLARY_FIELDS = (
     "id,thumb_1024_url,computed_geometry,computed_compass_angle,"
     "captured_at,sequence,is_pano"
 )
 START_CAPTURED_AT = "2023-01-01T00:00:00Z"
-API_LIMIT = 200
 
 MIN_DISTANCE_METERS = 15.0
 RANDOM_SEED = 42
 
+# Dataset directories.
 DATASET_DIR = PROJECT_ROOT / "dataset_poa_mapillary"
 IMAGES_DIR = DATASET_DIR / "images"
-METADATA_CSV = DATASET_DIR / "metadados_poa.csv"
-COM_POSTES_DIR = DATASET_DIR / "com_postes"
-SEM_POSTES_DIR = DATASET_DIR / "sem_postes"
-METADATA_FILTERED_CSV = DATASET_DIR / "metadados_com_postes.csv"
 
-# Mantenha o arquivo de pesos na raiz do projeto.
+# Image classification directories.
+POSTES_COM_ARVORES_PROXIMAS_DIR = (
+    DATASET_DIR / "postes_com_arvores_proximas"
+)
+POSTES_SEM_ARVORES_PROXIMAS_DIR = (
+    DATASET_DIR / "postes_sem_arvores_proximas"
+)
+
+METADATA_CSV = DATASET_DIR / "metadados_poa.csv"
+METADATA_TRIAGE_CSV = DATASET_DIR / "metadados_triagem.csv"
+
+# Model configuration.
 MODEL_WEIGHTS = PROJECT_ROOT / "yolov8s-worldv2.pt"
-TARGET_CLASSES = ["utility pole", "electricity pole", "light pole"]
+
+POLE_CLASSES = [
+    "utility pole",
+    "electricity pole",
+    "light pole",
+]
+
+TREE_CLASSES = [
+    "tree",
+]
+
+TREE_POLE_PROXIMITY_RATIO = 0.5
+
+TARGET_CLASSES = POLE_CLASSES + TREE_CLASSES
+
 CONF_THRESHOLD = 0.18
 IMAGE_SIZE = 640
 MIN_NORMALIZED_HEIGHT = 0.15

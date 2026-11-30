@@ -1,4 +1,6 @@
 import sys
+import time
+from pathlib import Path
 from typing import Any
 
 import requests
@@ -10,13 +12,80 @@ from .config import (
     START_CAPTURED_AT,
 )
 
+MAX_RETRIES = 4
+RETRY_STATUS_CODES = {429, 500, 502, 503, 504}
+
+
+def _requisitar_com_retry(
+    session: requests.Session,
+    url: str,
+    headers: dict[str, str] | None = None,
+    params: dict[str, str | int] | None = None,
+    timeout: float = 30.0,
+    max_retries: int = MAX_RETRIES,
+) -> requests.Response:
+    """Execute a GET request with exponential backoff for transient errors."""
+    last_exc: Exception | None = None
+
+    for tentativa in range(1, max_retries + 1):
+        try:
+            response = session.get(
+                url,
+                headers=headers,
+                params=params,
+                timeout=timeout,
+            )
+
+            if response.status_code in RETRY_STATUS_CODES:
+                raise requests.HTTPError(
+                    f"HTTP {response.status_code} temporário",
+                    response=response,
+                )
+
+            response.raise_for_status()
+            return response
+
+        except requests.RequestException as exc:
+            last_exc = exc
+            is_retryable = isinstance(
+                exc,
+                (requests.Timeout, requests.ConnectionError),
+            ) or (
+                isinstance(exc, requests.HTTPError)
+                and exc.response is not None
+                and exc.response.status_code in RETRY_STATUS_CODES
+            )
+
+            if not is_retryable or tentativa == max_retries:
+                raise
+
+            espera = 2 ** (tentativa - 1)
+            print(
+                f"  [!] Tentativa {tentativa}/{max_retries} falhou "
+                f"({exc}). Tentando novamente em {espera}s...",
+                file=sys.stderr,
+            )
+            time.sleep(espera)
+
+    raise RuntimeError(f"Falha inesperada na requisição para {url}") from last_exc
+
 
 def consultar_celula(
     session: requests.Session,
     celula: tuple[float, float, float, float],
     headers: dict[str, str],
 ) -> list[dict[str, Any]]:
-    """Consulta a API Mapillary para uma célula da área de interesse."""
+    """
+    Query Mapillary images for a geographic cell.
+
+    Automatically follows pagination until no additional pages are available.
+    """
+    if not MAPILLARY_API_URL:
+        raise RuntimeError(
+            "MAPILLARY_API_URL não configurada. "
+            "Verifique a variável no arquivo .env."
+        )
+
     min_lon, min_lat, max_lon, max_lat = celula
     bbox_str = f"{min_lon},{min_lat},{max_lon},{max_lat}"
 
@@ -34,16 +103,28 @@ def consultar_celula(
 
     while url:
         if url in urls_visitadas:
-            print(f"  [!] Paginação repetida detectada para {bbox_str}.", file=sys.stderr)
+            print(
+                f"  [!] Paginação repetida detectada para {bbox_str}.",
+                file=sys.stderr,
+            )
             break
+
         urls_visitadas.add(url)
 
         try:
-            response = session.get(url, headers=headers, params=params, timeout=30)
-            response.raise_for_status()
+            response = _requisitar_com_retry(
+                session=session,
+                url=url,
+                headers=headers,
+                params=params,
+                timeout=30.0,
+            )
             payload = response.json()
+
         except requests.RequestException as exc:
-            raise RuntimeError(f"Falha ao consultar célula {bbox_str}: {exc}") from exc
+            raise RuntimeError(
+                f"Falha ao consultar célula {bbox_str}: {exc}"
+            ) from exc
 
         for item in payload.get("data", []):
             if item.get("is_pano") is True:
@@ -51,13 +132,16 @@ def consultar_celula(
 
             image_id = str(item.get("id", "")).strip()
             thumb_url = item.get("thumb_1024_url")
-            coordinates = item.get("computed_geometry", {}).get("coordinates", [])
+            coordinates = (
+                item.get("computed_geometry", {}).get("coordinates", [])
+            )
 
             if not image_id or not thumb_url or len(coordinates) != 2:
                 continue
 
             try:
-                longitude, latitude = float(coordinates[0]), float(coordinates[1])
+                longitude = float(coordinates[0])
+                latitude = float(coordinates[1])
             except (TypeError, ValueError):
                 continue
 
@@ -78,21 +162,38 @@ def consultar_celula(
 
 
 def baixar_imagem(
-    session: requests.Session, url: str, destino
+    session: requests.Session,
+    url: str,
+    destino: Path,
 ) -> bool:
-    """Baixa a imagem, preservando arquivos já existentes e não vazios."""
+    """Download an image, preserving existing non-empty files."""
     if destino.is_file() and destino.stat().st_size > 0:
         return True
 
     try:
-        response = session.get(url, timeout=30)
-        response.raise_for_status()
+        response = _requisitar_com_retry(
+            session=session,
+            url=url,
+            headers=None,
+            params=None,
+            timeout=30.0,
+        )
+
         if not response.content:
-            print(f"  [!] Download vazio: {destino.name}", file=sys.stderr)
+            print(
+                f"  [!] Download vazio: {destino.name}",
+                file=sys.stderr,
+            )
             return False
+
         destino.parent.mkdir(parents=True, exist_ok=True)
         destino.write_bytes(response.content)
+
         return True
+
     except requests.RequestException as exc:
-        print(f"  [!] Falha ao baixar {destino.name}: {exc}", file=sys.stderr)
+        print(
+            f"  [!] Falha ao baixar {destino.name}: {exc}",
+            file=sys.stderr,
+        )
         return False

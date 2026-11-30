@@ -1,122 +1,133 @@
-import hashlib
 import shutil
 import sys
-import time
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
-import requests
 import torch
-from ultralytics import YOLOWorld
-from ultralytics.utils import WEIGHTS_DIR
+from ultralytics import YOLOE
 
 from .config import (
-    CLIP_VIT_B32_SHA256,
-    CLIP_VIT_B32_URL,
-    COM_POSTES_DIR,
     CONF_THRESHOLD,
     IMAGE_SIZE,
+    IMAGES_DIR,
     METADATA_CSV,
-    METADATA_FILTERED_CSV,
+    METADATA_TRIAGE_CSV,
     MIN_NORMALIZED_HEIGHT,
     MODEL_WEIGHTS,
-    SEM_POSTES_DIR,
+    POLE_CLASSES,
+    POSTES_COM_ARVORES_PROXIMAS_DIR,
+    POSTES_SEM_ARVORES_PROXIMAS_DIR,
     TARGET_CLASSES,
-    IMAGES_DIR,
+    TREE_CLASSES,
+    TREE_POLE_PROXIMITY_RATIO,
 )
 
 
 def detectar_dispositivo() -> str:
-    """Seleciona MPS, CUDA ou CPU, conforme disponibilidade."""
+    """Select MPS, CUDA, or CPU based on availability."""
     if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         return "mps"
+
     if torch.cuda.is_available():
         return "cuda"
+
     return "cpu"
 
 
-def calcular_sha256(caminho: Path) -> str:
-    hasher = hashlib.sha256()
-    with caminho.open("rb") as arquivo:
-        for bloco in iter(lambda: arquivo.read(1024 * 1024), b""):
-            hasher.update(bloco)
-    return hasher.hexdigest()
+def distancia_entre_caixas(
+    caixa_a: list[float],
+    caixa_b: list[float],
+) -> float:
+    """
+    Calculate the minimum Euclidean distance between two bounding boxes.
 
+    Returns zero when the boxes overlap.
+    """
+    ax1, ay1, ax2, ay2 = caixa_a
+    bx1, by1, bx2, by2 = caixa_b
 
-def garantir_pesos_clip(max_tentativas: int = 8) -> Path:
-    """Baixa/retoma o CLIP e valida o arquivo pelo SHA256 esperado."""
-    clip_dir = Path(WEIGHTS_DIR) / "clip"
-    clip_dir.mkdir(parents=True, exist_ok=True)
-    destino = clip_dir / "ViT-B-32.pt"
-
-    if destino.is_file() and calcular_sha256(destino) == CLIP_VIT_B32_SHA256:
-        return destino
-
-    with requests.Session() as session:
-        tamanho_esperado = 0
-        try:
-            head = session.head(CLIP_VIT_B32_URL, timeout=30, allow_redirects=True)
-            head.raise_for_status()
-            tamanho_esperado = int(head.headers.get("Content-Length", 0))
-        except requests.RequestException:
-            pass
-
-        for tentativa in range(1, max_tentativas + 1):
-            bytes_atuais = destino.stat().st_size if destino.is_file() else 0
-
-            if tamanho_esperado and bytes_atuais >= tamanho_esperado:
-                if calcular_sha256(destino) == CLIP_VIT_B32_SHA256:
-                    return destino
-                print("  [!] CLIP corrompido; reiniciando download.")
-                destino.unlink(missing_ok=True)
-                bytes_atuais = 0
-
-            headers = {}
-            if bytes_atuais:
-                headers["Range"] = f"bytes={bytes_atuais}-"
-                print(
-                    f"Retomando CLIP a partir de {bytes_atuais / (1024 * 1024):.1f} MiB "
-                    f"(tentativa {tentativa}/{max_tentativas})..."
-                )
-            else:
-                print(f"Baixando CLIP (tentativa {tentativa}/{max_tentativas})...")
-
-            try:
-                with session.get(
-                    CLIP_VIT_B32_URL, headers=headers, stream=True, timeout=60
-                ) as response:
-                    if response.status_code == 416:
-                        destino.unlink(missing_ok=True)
-                        continue
-                    response.raise_for_status()
-                    modo = (
-                        "ab" if response.status_code == 206 and bytes_atuais else "wb"
-                    )
-                    with destino.open(modo) as arquivo:
-                        for chunk in response.iter_content(chunk_size=1024 * 1024):
-                            if chunk:
-                                arquivo.write(chunk)
-            except requests.RequestException as exc:
-                print(f"  [!] Falha de rede: {exc}. Tentando novamente...", file=sys.stderr)
-                time.sleep(2)
-                continue
-
-            if destino.is_file() and calcular_sha256(destino) == CLIP_VIT_B32_SHA256:
-                print("Pesos CLIP verificados (SHA256 válido).")
-                return destino
-
-            tamanho_final = destino.stat().st_size if destino.is_file() else 0
-            if tamanho_esperado and tamanho_final < tamanho_esperado:
-                continue
-            destino.unlink(missing_ok=True)
-
-    raise RuntimeError(
-        "Não foi possível validar o SHA256 do CLIP após "
-        f"{max_tentativas} tentativas."
+    distancia_x = max(
+        0.0,
+        ax1 - bx2,
+        bx1 - ax2,
     )
 
+    distancia_y = max(
+        0.0,
+        ay1 - by2,
+        by1 - ay2,
+    )
 
-def imagem_possui_poste_valido(model: YOLOWorld, caminho_imagem: Path, device: str) -> bool:
+    return (distancia_x**2 + distancia_y**2) ** 0.5
+
+
+def distancia_entre_poligonos(
+    poligono_a: np.ndarray,
+    poligono_b: np.ndarray,
+    passo_amostragem: int = 4,
+) -> float:
+    """
+    Calculate approximate minimum Euclidean distance between two polygons.
+
+    Subsamples vertices to keep runtime fast across hundreds of images.
+    """
+    if poligono_a.size == 0 or poligono_b.size == 0:
+        return float("inf")
+
+    pts_a = poligono_a[::passo_amostragem]
+    pts_b = poligono_b[::passo_amostragem]
+
+    if len(pts_a) == 0:
+        pts_a = poligono_a[:1]
+    if len(pts_b) == 0:
+        pts_b = poligono_b[:1]
+
+    min_dist_sq = float("inf")
+    tamanho_bloco = 256
+
+    for inicio in range(0, len(pts_a), tamanho_bloco):
+        bloco_a = pts_a[inicio : inicio + tamanho_bloco]
+        diff = bloco_a[:, None, :] - pts_b[None, :, :]
+        dist_sq = np.sum(diff * diff, axis=-1)
+        menor_bloco = float(np.min(dist_sq))
+        if menor_bloco < min_dist_sq:
+            min_dist_sq = menor_bloco
+
+    return float(np.sqrt(min_dist_sq))
+
+
+def distancia_entre_instancias(
+    instancia_poste: dict[str, object],
+    instancia_arvore: dict[str, object],
+) -> float:
+    """Compute distance using segmentation masks when available, else boxes."""
+    mascara_poste = instancia_poste.get("mask")
+    mascara_arvore = instancia_arvore.get("mask")
+
+    if isinstance(mascara_poste, np.ndarray) and isinstance(
+        mascara_arvore, np.ndarray
+    ):
+        if len(mascara_poste) >= 3 and len(mascara_arvore) >= 3:
+            return distancia_entre_poligonos(mascara_poste, mascara_arvore)
+
+    caixa_poste = instancia_poste["bbox"]
+    caixa_arvore = instancia_arvore["bbox"]
+    assert isinstance(caixa_poste, list) and isinstance(caixa_arvore, list)
+    return distancia_entre_caixas(caixa_poste, caixa_arvore)
+
+
+def imagem_possui_poste_valido(
+    model: YOLOE,
+    caminho_imagem: Path,
+    device: str,
+) -> tuple[bool, bool]:
+    """
+    Segment valid poles and trees in an image and check proximity.
+
+    Returns:
+        (has_valid_pole, has_nearby_tree)
+    """
     resultados = model.predict(
         source=str(caminho_imagem),
         conf=CONF_THRESHOLD,
@@ -125,85 +136,228 @@ def imagem_possui_poste_valido(model: YOLOWorld, caminho_imagem: Path, device: s
         verbose=False,
     )
 
+    instancias_postes: list[dict[str, object]] = []
+    instancias_arvores: list[dict[str, object]] = []
+    classes_arvore = set(TREE_CLASSES) if TREE_CLASSES else {"tree"}
+
     for resultado in resultados:
         if resultado.boxes is None or len(resultado.boxes) == 0:
             continue
-        for xywhn in resultado.boxes.xywhn:
-            if float(xywhn[3]) >= MIN_NORMALIZED_HEIGHT:
-                return True
-    return False
+
+        poligonos = (
+            resultado.masks.xy
+            if getattr(resultado, "masks", None) is not None
+            and resultado.masks is not None
+            and resultado.masks.xy is not None
+            else None
+        )
+
+        for idx, caixa in enumerate(resultado.boxes):
+            class_id = int(caixa.cls.item())
+            class_name = resultado.names[class_id]
+
+            xyxy = [
+                float(value)
+                for value in caixa.xyxy[0].tolist()
+            ]
+
+            altura_normalizada = float(
+                caixa.xywhn[0][3].item()
+            )
+
+            mascara_xy = (
+                poligonos[idx]
+                if poligonos is not None and idx < len(poligonos)
+                else None
+            )
+
+            if class_name in POLE_CLASSES:
+                if altura_normalizada >= MIN_NORMALIZED_HEIGHT:
+                    instancias_postes.append({
+                        "bbox": xyxy,
+                        "mask": mascara_xy,
+                    })
+
+            elif class_name in classes_arvore:
+                instancias_arvores.append({
+                    "bbox": xyxy,
+                    "mask": mascara_xy,
+                })
+
+    if not instancias_postes:
+        return False, False
+
+    if not instancias_arvores:
+        return True, False
+
+    for poste in instancias_postes:
+        caixa_poste = poste["bbox"]
+        assert isinstance(caixa_poste, list)
+        altura_poste = caixa_poste[3] - caixa_poste[1]
+
+        if altura_poste <= 0:
+            continue
+
+        distancia_maxima = (
+            altura_poste * TREE_POLE_PROXIMITY_RATIO
+        )
+
+        for arvore in instancias_arvores:
+            distancia = distancia_entre_instancias(poste, arvore)
+
+            if distancia <= distancia_maxima:
+                return True, True
+
+    return True, False
 
 
 def main() -> None:
     if not METADATA_CSV.is_file():
         raise SystemExit(
             f"ERRO: metadados não encontrados em {METADATA_CSV}. "
-            "Execute 'uv run python coletar.py' primeiro."
+            "Execute a coleta primeiro."
         )
 
-    COM_POSTES_DIR.mkdir(parents=True, exist_ok=True)
-    SEM_POSTES_DIR.mkdir(parents=True, exist_ok=True)
+    if "world" in MODEL_WEIGHTS.name.lower():
+        raise SystemExit(
+            f"ERRO: {MODEL_WEIGHTS.name} é um peso do YOLO-World, não do YOLOE. "
+            "Atualize MODEL_WEIGHTS no config.py para um peso YOLOE (ex.: yoloe-11s-seg.pt)."
+        )
+
+    POSTES_COM_ARVORES_PROXIMAS_DIR.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+    POSTES_SEM_ARVORES_PROXIMAS_DIR.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
 
     device = detectar_dispositivo()
     print(f"Dispositivo de inferência: {device}")
 
-    if not MODEL_WEIGHTS.is_file():
-        raise SystemExit(
-            f"ERRO: pesos YOLO-World não encontrados: {MODEL_WEIGHTS}. "
-            "Coloque yolov8s-worldv2.pt na raiz do projeto."
-        )
+    print(f"Carregando modelo YOLOE {MODEL_WEIGHTS.name}...")
+    model = YOLOE(str(MODEL_WEIGHTS))
 
-    print(f"Carregando modelo {MODEL_WEIGHTS.name}...")
-    model = YOLOWorld(str(MODEL_WEIGHTS))
-    garantir_pesos_clip()
-    model.set_classes(TARGET_CLASSES)
+    try:
+        text_pe = model.get_text_pe(TARGET_CLASSES)
+        model.set_classes(TARGET_CLASSES, text_pe)
+    except AssertionError as exc:
+        raise SystemExit(
+            "ERRO: o modelo carregado não suporta text prompt com set_classes(). "
+            "Use um checkpoint de segmentação YOLOE com prompt (ex.: yoloe-11s-seg.pt, sem '-pf')."
+        ) from exc
 
     dataframe = pd.read_csv(METADATA_CSV)
+
     if dataframe.empty:
-        print("O CSV está vazio. Nenhuma imagem para filtrar.")
-        dataframe.iloc[0:0].to_csv(METADATA_FILTERED_CSV, index=False)
+        print("O CSV está vazio. Nenhuma imagem para triar.")
+
+        dataframe.assign(
+            triage_class=pd.Series(dtype="object")
+        ).to_csv(METADATA_TRIAGE_CSV, index=False)
+
         return
 
-    registros_aprovados = []
-    aprovadas = 0
-    rejeitadas = 0
+    registros_triagem = []
+
+    com_arvores = 0
+    sem_arvores = 0
+    sem_postes = 0
+    imagens_ausentes = 0
+
     total = len(dataframe)
 
-    for progresso, (_, row) in enumerate(dataframe.iterrows(), start=1):
+    for progresso, (_, row) in enumerate(
+        dataframe.iterrows(),
+        start=1,
+    ):
         filename = str(row["filename"])
         origem = IMAGES_DIR / filename
 
         if not origem.is_file():
-            print(f"  [!] Imagem ausente, ignorando: {origem}", file=sys.stderr)
+            print(
+                f"  [!] Imagem ausente, ignorando: {origem}",
+                file=sys.stderr,
+            )
+            imagens_ausentes += 1
             continue
 
-        possui_poste = imagem_possui_poste_valido(model, origem, device)
-        if possui_poste:
-            shutil.copy2(origem, COM_POSTES_DIR / filename)
-            registros_aprovados.append(row)
-            aprovadas += 1
+        possui_poste, possui_arvore_proxima = (
+            imagem_possui_poste_valido(
+                model,
+                origem,
+                device,
+            )
+        )
+
+        if not possui_poste:
+            sem_postes += 1
+            continue
+
+        registro = row.to_dict()
+
+        if possui_arvore_proxima:
+            destino = (
+                POSTES_COM_ARVORES_PROXIMAS_DIR / filename
+            )
+            classe = "postes_com_arvores_proximas"
+            com_arvores += 1
+
         else:
-            shutil.copy2(origem, SEM_POSTES_DIR / filename)
-            rejeitadas += 1
+            destino = (
+                POSTES_SEM_ARVORES_PROXIMAS_DIR / filename
+            )
+            classe = "postes_sem_arvores_proximas"
+            sem_arvores += 1
+
+        shutil.copy2(origem, destino)
+
+        registro["triage_class"] = classe
+        registros_triagem.append(registro)
 
         if progresso % 25 == 0 or progresso == total:
             print(
                 f"Processadas: {progresso}/{total} | "
-                f"Com postes: {aprovadas} | Sem postes: {rejeitadas}"
+                f"Com árvores próximas: {com_arvores} | "
+                f"Sem árvores próximas: {sem_arvores} | "
+                f"Sem postes: {sem_postes}"
             )
 
-    aprovados_df = pd.DataFrame(registros_aprovados, columns=dataframe.columns)
-    aprovados_df.to_csv(METADATA_FILTERED_CSV, index=False)
+    dataframe_triagem = pd.DataFrame(
+        registros_triagem,
+        columns=list(dataframe.columns) + ["triage_class"],
+    )
 
-    print("\\n=== Resumo da triagem YOLO-World ===")
-    print(f"Total avaliado : {aprovadas + rejeitadas}")
-    print(f"Com postes     : {aprovadas} -> {COM_POSTES_DIR}")
-    print(f"Sem postes     : {rejeitadas} -> {SEM_POSTES_DIR}")
-    print(f"Metadados      : {METADATA_FILTERED_CSV}")
+    dataframe_triagem.to_csv(
+        METADATA_TRIAGE_CSV,
+        index=False,
+    )
 
-    if not aprovados_df.empty and "split" in aprovados_df.columns:
-        print("\\nDistribuição por split:")
-        print(aprovados_df["split"].value_counts().to_string())
+    print("\n=== Resumo da triagem YOLOE ===")
+    print(f"Total de imagens       : {total}")
+    print(f"Imagens com postes     : {com_arvores + sem_arvores}")
+    print(f"Com árvores próximas   : {com_arvores}")
+    print(f"Sem árvores próximas   : {sem_arvores}")
+    print(f"Sem postes detectados  : {sem_postes}")
+    print(f"Imagens ausentes       : {imagens_ausentes}")
+    print(
+        f"Com árvores próximas  -> "
+        f"{POSTES_COM_ARVORES_PROXIMAS_DIR}"
+    )
+    print(
+        f"Sem árvores próximas  -> "
+        f"{POSTES_SEM_ARVORES_PROXIMAS_DIR}"
+    )
+    print(f"Metadados              : {METADATA_TRIAGE_CSV}")
+
+    if not dataframe_triagem.empty and "split" in dataframe_triagem.columns:
+        print("\nDistribuição por split:")
+        print(
+            dataframe_triagem["split"]
+            .value_counts()
+            .to_string()
+        )
 
 
 if __name__ == "__main__":
