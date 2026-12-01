@@ -1,3 +1,4 @@
+import random
 import sys
 import time
 from pathlib import Path
@@ -12,8 +13,9 @@ from .config import (
     START_CAPTURED_AT,
 )
 
-MAX_RETRIES = 4
-RETRY_STATUS_CODES = {429, 500, 502, 503, 504}
+MAX_RETRIES = 6
+BASE_RETRY_DELAY = 3.0
+RETRY_STATUS_CODES = {408, 429, 500, 502, 503, 504}
 
 
 def _requisitar_com_retry(
@@ -24,7 +26,7 @@ def _requisitar_com_retry(
     timeout: float = 30.0,
     max_retries: int = MAX_RETRIES,
 ) -> requests.Response:
-    """Execute a GET request with exponential backoff for transient errors."""
+    """Execute a GET request with exponential backoff and jitter for transient errors."""
     last_exc: Exception | None = None
 
     for tentativa in range(1, max_retries + 1):
@@ -59,10 +61,11 @@ def _requisitar_com_retry(
             if not is_retryable or tentativa == max_retries:
                 raise
 
-            espera = 2 ** (tentativa - 1)
+            jitter = random.uniform(0.2, 1.5)
+            espera = BASE_RETRY_DELAY * (2 ** (tentativa - 1)) + jitter
             print(
                 f"  [!] Tentativa {tentativa}/{max_retries} falhou "
-                f"({exc}). Tentando novamente em {espera}s...",
+                f"({exc}). Tentando novamente em {espera:.1f}s...",
                 file=sys.stderr,
             )
             time.sleep(espera)
@@ -79,6 +82,8 @@ def consultar_celula(
     Query Mapillary images for a geographic cell.
 
     Automatically follows pagination until no additional pages are available.
+    If a cell or pagination page still fails after retries, logs a warning and
+    returns partial/empty results without aborting the whole collection.
     """
     if not MAPILLARY_API_URL:
         raise RuntimeError(
@@ -121,10 +126,13 @@ def consultar_celula(
             )
             payload = response.json()
 
-        except requests.RequestException as exc:
-            raise RuntimeError(
-                f"Falha ao consultar célula {bbox_str}: {exc}"
-            ) from exc
+        except (requests.RequestException, ValueError) as exc:
+            print(
+                f"  [!] Falha persistente na célula {bbox_str}: {exc}. "
+                "Seguindo para a próxima consulta...",
+                file=sys.stderr,
+            )
+            break
 
         for item in payload.get("data", []):
             if item.get("is_pano") is True:
